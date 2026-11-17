@@ -20,6 +20,8 @@ import time
 import serial
 
 PATCH = r"""P=$(pidof ciapp)
+echo KEYBUF
+dd if=/proc/$P/mem bs=1 skip=$((0x166b60)) count=128 2>/dev/null | hexdump -C
 V=$(dd if=/proc/$P/mem bs=1 skip=$((0x169814)) count=4 2>/dev/null | hexdump -v -e '1/4 "%u"')
 A=$(dd if=/proc/$P/mem bs=1 skip=$((0x169818)) count=4 2>/dev/null | hexdump -v -e '1/4 "%u"')
 echo RELAYPTR video=$V audio=$A

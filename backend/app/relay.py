@@ -106,6 +106,23 @@ class RelayProtocol(asyncio.DatagramProtocol):
         except OSError:
             pass
 
+    @staticmethod
+    def _looks_like_kcp(data: bytes) -> bool:
+        """Rootless podman rewrites the camera source IP to 10.89.6.x.
+
+        Identify camera KCP by the standard header shape, not by the observed
+        source address.
+        """
+        if len(data) < KCP_HEADER_SIZE or data[4] not in (
+            IKCP_CMD_PUSH, IKCP_CMD_ACK, IKCP_CMD_WASK, IKCP_CMD_WINS,
+        ):
+            return False
+        try:
+            length = KCP_HEADER.unpack_from(data)[7]
+        except struct.error:
+            return False
+        return length <= len(data) - KCP_HEADER_SIZE
+
     def _handle_camera_sync(self, data: bytes, addr: tuple[str, int]) -> None:
         """Decode the camera's 0x90-wrapped cmd:sync and answer it."""
         try:
@@ -179,16 +196,16 @@ class RelayProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if not data:
             return
-        is_camera = bool(settings.camera_ip and addr[0] == settings.camera_ip)
+        is_kcp = self._looks_like_kcp(data)
+        is_camera = bool(
+            (settings.camera_ip and addr[0] == settings.camera_ip) or is_kcp
+        )
         if is_camera:
             self.camera_addr = addr
         if not (len(data) > 1 and data[0] == 0x90):
             if is_camera:
-                # KCP PUSH/ACK/WASK/WINS has a command byte at offset 4.
                 payload = None
-                if len(data) >= KCP_HEADER_SIZE and data[4] in (
-                    IKCP_CMD_PUSH, IKCP_CMD_ACK, IKCP_CMD_WASK, IKCP_CMD_WINS,
-                ):
+                if is_kcp:
                     payload = self._handle_kcp(data, addr)
                 elif data[0] in (0x80, 0x81, 0x82, 0x83):
                     # Plain RTP fallback (relay mode disabled).
@@ -208,8 +225,9 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.peers.add(addr)
 
         if data[:1] == b"\x90" and self.transport is not None:
-            if is_camera:
-                self._handle_camera_sync(data, addr)
+            # The camera's sync is also NAT-rewritten to 10.89.6.x; identify
+            # it from the decrypted JSON (`from:3` / `peer:APP`).
+            self._handle_camera_sync(data, addr)
             try:
                 self.transport.sendto(data, addr)
                 # Also forward the punch to the camera's RTP socket.  ciapp
