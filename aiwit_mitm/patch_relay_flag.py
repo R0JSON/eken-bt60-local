@@ -19,6 +19,23 @@ import time
 
 import serial
 
+STAY = r"""i=0
+while [ $i -lt 25 ]; do
+  P=$(pidof ciapp)
+  if [ -n "$P" ]; then
+    for A in $((0x5c9cc)) $((0x29214)) $((0x29304)) $((0x293ac)) $((0x29358)); do
+      printf '\036\377\057\341' | dd of=/proc/$P/mem bs=4 count=1 seek=$((A/4)) conv=notrunc 2>/dev/null
+    done
+    printf '\000\000\000\000' | dd of=/proc/$P/mem bs=4 count=1 seek=$((0x1736b8/4)) conv=notrunc 2>/dev/null
+    printf '\000\000\000\000' | dd of=/proc/$P/mem bs=4 count=1 seek=$((0x1736bc/4)) conv=notrunc 2>/dev/null
+    echo STAYPATCHED
+    break
+  fi
+  i=$((i+1))
+  sleep 0.2
+done
+"""
+
 PATCH = r"""P=$(pidof ciapp)
 echo KEYBUF
 dd if=/proc/$P/mem bs=1 skip=$((0x166b60)) count=128 2>/dev/null | hexdump -C
@@ -51,6 +68,7 @@ def main() -> int:
     deadline = time.time() + args.seconds
     tail = b""
     patched = False
+    stay_patched = False
     print(f"[*] watching {args.port} for 131090", flush=True)
     try:
         while time.time() < deadline:
@@ -59,8 +77,16 @@ def main() -> int:
                 continue
             raw.write(chunk)
             tail = (tail + chunk)[-20000:]
-            if b"WAKEUP_TYPE_PIR" in chunk:
-                print("[+] PIR boot seen", flush=True)
+            if not stay_patched and (
+                b"WAKEUP_TYPE_PIR" in chunk or b"wakeup_type: 2" in chunk
+            ):
+                stay_patched = True
+                print("[+] PIR boot seen; applying stay-awake patch", flush=True)
+                ser.write((STAY + "\n").encode())
+                ser.flush()
+            if b"STAYPATCHED" in tail:
+                print("[+] stay-awake patch applied", flush=True)
+                tail = tail.replace(b"STAYPATCHED", b"STAY_DONE")
             if not patched and b"cmd_server_msg_proc[131090]" in tail:
                 patched = True
                 print("[+] 131090 seen; patching relay flags", flush=True)
