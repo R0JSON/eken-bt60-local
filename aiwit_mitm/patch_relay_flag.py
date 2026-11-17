@@ -44,6 +44,9 @@ def main() -> int:
     args = parser.parse_args()
 
     ser = serial.Serial(args.port, args.baud, timeout=0.5)
+    # Do not assert DTR/RTS: on the BT60 they are wired to the SoC reset.
+    ser.dtr = False
+    ser.rts = False
     deadline = time.time() + args.seconds
     tail = b""
     patched = False

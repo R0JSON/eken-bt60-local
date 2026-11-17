@@ -109,6 +109,10 @@ class CameraSerial:
                 f"cannot open {port}: {exc}\n"
                 f"Close picocom/minicom first. Check owner with: fuser -v {port}"
             ) from exc
+        # On the BT60 the USB-UART DTR/RTS lines are wired to the SoC reset.
+        # Asserting them on open power-cycles the camera and eats PIR events.
+        self.ser.dtr = False
+        self.ser.rts = False
         time.sleep(0.2)
         self.ser.reset_input_buffer()
 

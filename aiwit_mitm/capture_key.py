@@ -28,6 +28,9 @@ def main() -> int:
 
     try:
         ser = serial.Serial(args.port, args.baud, timeout=0.5)
+        # Do not assert DTR/RTS: on the BT60 they are wired to the SoC reset.
+        ser.dtr = False
+        ser.rts = False
     except serial.SerialException as exc:
         print(f"[-] open {args.port}: {exc}", file=sys.stderr)
         return 1
