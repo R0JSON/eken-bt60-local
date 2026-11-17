@@ -47,6 +47,7 @@ def main() -> int:
     # Do not assert DTR/RTS: on the BT60 they are wired to the SoC reset.
     ser.dtr = False
     ser.rts = False
+    raw = open("/tmp/opencode/uart_raw.log", "ab", buffering=0)
     deadline = time.time() + args.seconds
     tail = b""
     patched = False
@@ -56,7 +57,10 @@ def main() -> int:
             chunk = ser.read(4096)
             if not chunk:
                 continue
+            raw.write(chunk)
             tail = (tail + chunk)[-20000:]
+            if b"WAKEUP_TYPE_PIR" in chunk:
+                print("[+] PIR boot seen", flush=True)
             if not patched and b"cmd_server_msg_proc[131090]" in tail:
                 patched = True
                 print("[+] 131090 seen; patching relay flags", flush=True)
@@ -67,6 +71,7 @@ def main() -> int:
                 print(tail[start:].decode("utf-8", "replace"), flush=True)
                 return 0
     finally:
+        raw.close()
         ser.close()
     print("[-] timeout", file=sys.stderr)
     return 2
