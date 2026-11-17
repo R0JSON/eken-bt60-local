@@ -667,6 +667,11 @@ class CmdServer:
             while peer in self.sessions:
                 # Viewer NAT punch every 2 s, like the app's LiveSession.
                 self.relay.send_to_camera(peer, self._build_sync_packet(peer))
+                # Path B: tell ciapp a viewer is present and relay/KCP mode
+                # is enabled.  The camera's thread_rtp_recv_main consumes
+                # clients_cnt/relay_enable/video_recv_rate and calls
+                # rtp_send_relay_enable_set(1).
+                self.relay.send_relay_control(peer)
                 if tick % 4 == 0:
                     camera = self._camera_for(peer)
                     if camera is not None and camera.channel == "cmd":
