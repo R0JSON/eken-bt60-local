@@ -577,15 +577,17 @@ class CmdServer:
                 **base,
             })
 
-    @staticmethod
-    def _camera_preview_payload(peer: str,
+    def _camera_preview_payload(self, peer: str,
                                 session: dict[str, Any]) -> dict[str, Any]:
         """Camera-side preview command.
 
         The firmware variants use different names for the same relay tuple
         (`ip`/`video_port` vs `relay_ip`/`relay_port`), so include aliases.
-        Setting the relay/stream type to 0 asks for the plain UDP relay instead
-        of the vendor P2P/KCP path.
+
+        A non-empty `peer` is required: ciapp's 131090 handler branches at
+        `0x5b180`, calls `rtp_send_relay_enable_set(1)` and starts the KCP
+        `relay_video` path.  Without it the camera keeps the plain relay
+        disabled and never sends KCP/RTP to us.  This is the Path B trigger.
         """
         ip = session.get("ip", settings.public_ip)
         video = session.get("video_port", settings.udp_base)
@@ -602,8 +604,10 @@ class CmdServer:
             "current_time": int(now.timestamp()),
             "what": 131090,
             "uid": peer,
-            # Do not send "peer": ciapp's 131090 handler treats a non-empty
-            # peer as a P2P request and never uses the ip/video_port relay.
+            # Non-empty peer selects ciapp's relay/KCP branch (0x5b180),
+            # which calls rtp_send_relay_enable_set(1).  The vendor cloud
+            # puts the viewer's app SN here; uid stays the camera SN.
+            "peer": self.app_sn or "APP",
             "pk": session.get("pk", ""),
             "ip": ip,
             "video_ip": ip,
@@ -622,7 +626,7 @@ class CmdServer:
             "type": 0,
             "relay_type": 0,
             "stream_type": 0,
-            "kcp": 0,
+            "kcp": 1,
             "p2p": 0,
         }
 
