@@ -1,0 +1,8 @@
+:80 {
+    reverse_proxy backend:8000
+}
+
+:443 {
+    tls /certs/cert.pem /certs/key.pem
+    reverse_proxy backend:8000
+}

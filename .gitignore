@@ -1,0 +1,46 @@
+# Local backend runtime data (database, OSS objects, TLS certs, secrets)
+backend/data/
+backend/certs/
+backend/.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Android / Gradle
+**/build/
+**/.gradle/
+**/.idea/
+**/local.properties
+**/*.iml
+**/captures/
+**/.externalNativeBuild/
+**/.cxx/
+*.apk
+*.aab
+*.keystore
+# The viewer keeps a stable debug keystore so debug builds upgrade in place.
+!aiwit-viewer/app/debug.keystore
+
+# Large vendor/reference material and research captures
+mobile_app/
+reverse/
+extractions/
+network_captures/
+photos/
+datasheets/
+documents/
+dump.bin
+dump2.bin
+*.logcat
+uart_logs/
+aiwit_mitm/results/
+
+# Preserved private git histories (see README)
+.git-vendor-backup/
+
+# Temp
+tmp/
+.tmp/
