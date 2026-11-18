@@ -6,12 +6,10 @@ services:
     volumes:
       - ./data:/data
       - ./certs:/certs
-    ports:
-      - "8000:8000"
-      - "8891:8891"
-      - "9307:9307"
-      - "9307:9307/udp"
-      - "30000-30127:30000-30127/udp"
+    # The camera uses a range of UDP source ports for FEC/KCP.  Rootless
+    # podman's port forwarder drops most of those datagrams (conntrack only
+    # keeps a few mappings), so the media relay must run in the host netns.
+    network_mode: host
     restart: unless-stopped
     healthcheck:
       test:

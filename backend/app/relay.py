@@ -63,7 +63,7 @@ def relay_control_json(clients: int = 1) -> bytes:
         {
             "clients_cnt": clients,
             "relay_enable": 1,
-            "video_recv_rate": 0.0,
+            "video_recv_rate": 1000.0,
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -91,7 +91,10 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.kcp: dict[tuple[str, int], KcpState] = {}
         self.last_control = 0.0
         self.sync_logged: set[tuple[str, int]] = set()
+        self.viewer_logged: set[tuple[str, int]] = set()
         self.fec_logged: set[tuple[str, int]] = set()
+        self.fec_forward_logged: set[tuple[str, int]] = set()
+        self.sync_raw_logged: set[tuple[str, int]] = set()
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -135,6 +138,11 @@ class RelayProtocol(asyncio.DatagramProtocol):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return
         if msg.get("cmd") != "sync":
+            return
+        if int(msg.get("from", 0)) == 1:
+            if addr not in self.viewer_logged:
+                self.viewer_logged.add(addr)
+                log.info("viewer sync from %s", addr)
             return
         if not (int(msg.get("from", 0)) == 3 or msg.get("peer") == "APP"):
             return
@@ -189,6 +197,10 @@ class RelayProtocol(asyncio.DatagramProtocol):
         elif payload[:1] and payload[0] in (0x80, 0x81, 0x82, 0x83):
             inner = payload
         if inner:
+            if addr not in self.fec_forward_logged:
+                self.fec_forward_logged.add(addr)
+                log.info("FEC forward peers=%s payload_first=%s",
+                         list(self.peers), inner[:8].hex())
             for peer in list(self.peers):
                 if peer == addr:
                     continue
@@ -274,6 +286,13 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.peers.add(addr)
 
         if data[:1] == b"\x90" and self.transport is not None:
+            if addr not in self.sync_raw_logged:
+                self.sync_raw_logged.add(addr)
+                try:
+                    body = _xor_decode(data[12:])[:160].decode("utf-8", "replace")
+                except Exception:
+                    body = "<decode failed>"
+                log.info("0x90 sync from %s len=%s body=%s", addr, len(data), body)
             # The camera's sync is also NAT-rewritten to 10.89.6.x; identify
             # it from the decrypted JSON (`from:3` / `peer:APP`).
             self._handle_camera_sync(data, addr)

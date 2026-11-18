@@ -167,6 +167,9 @@ class LiveSession(private val context: Context) {
 
     private val connectJobs = mutableMapOf<String, Job>()
     private val udpReceiverJobs = mutableMapOf<String, Job>()
+    // pk used by the running UDP receiver.  A new camera session carries a new
+    // pk; the receiver must be restarted so n1.c.k decrypts with it.
+    private val udpReceiverPk = mutableMapOf<String, String>()
 
     /**
      * Hand off the cmd-server's `wakeup`/`preview-start` reply. The reply
@@ -209,12 +212,18 @@ class LiveSession(private val context: Context) {
         // the cloud is already streaming to.
         if (cloudIp.isNotBlank() && videoPort > 0) {
             val existing = udpReceiverJobs[deviceSn]
-            if (existing == null || !existing.isActive) {
+            val pkChanged = udpReceiverPk[deviceSn] != pk
+            if (existing == null || !existing.isActive || pkChanged) {
+                if (pkChanged && existing?.isActive == true) {
+                    Log.i(TAG, "UDP video receiver for $deviceSn restarting for new pk=${pk.take(6)}…")
+                    existing.cancel()
+                }
+                udpReceiverPk[deviceSn] = pk
                 udpReceiverJobs[deviceSn] = scope.launch {
                     runUdpVideoReceiver(deviceSn, cloudIp, videoPort, pk, speakPort)
                 }
             } else {
-                Log.i(TAG, "UDP video receiver for $deviceSn already running — pk refreshed only")
+                Log.i(TAG, "UDP video receiver for $deviceSn already running — same pk")
             }
         }
     }
@@ -223,6 +232,7 @@ class LiveSession(private val context: Context) {
         pollerJobs.remove(deviceSn)?.cancel()
         connectJobs.remove(deviceSn)?.cancel()
         udpReceiverJobs.remove(deviceSn)?.cancel()
+        udpReceiverPk.remove(deviceSn)
         if (!BuildConfig.AIWIT_LOCAL_BACKEND) {
             try { P2PSession.getInstance(context).disconnectToPeer(deviceSn) } catch (_: Throwable) {}
         }
