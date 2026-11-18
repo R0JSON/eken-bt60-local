@@ -210,7 +210,20 @@ def _device_for_sync(db: SQLSession, query: dict[str, str]) -> Device:
 
 def sync_recording(db: SQLSession, query: dict[str, str]) -> Recording:
     device = _device_for_sync(db, query)
-    file_name = query.get("fileName", "")
+    file_name = (query.get("fileName", "") or "").lstrip("/")
+    bucket = query.get("bucket") or settings.oss_bucket
+    # The background converter may already have replaced a .ts2 with an .mp4.
+    # Late RECORD_FILEINFO/oss_sync_file_v6 reports must update that MP4 row,
+    # not resurrect a hidden .ts2 entry pointing at a moved object.
+    converted = False
+    if file_name.lower().endswith(".ts2"):
+        mp4_name = file_name[:-4] + ".mp4"
+        try:
+            if _local_path(bucket, _safe_key(mp4_name)).is_file():
+                file_name = mp4_name
+                converted = True
+        except (OSError, ValueError):
+            pass
     existing = db.exec(
         select(Recording).where(
             Recording.device_id == device.id,
@@ -229,13 +242,13 @@ def sync_recording(db: SQLSession, query: dict[str, str]) -> Recording:
         existing = Recording(
             device_id=device.id or 0,
             file_name=file_name,
-            bucket=query.get("bucket") or settings.oss_bucket,
+            bucket=bucket,
             endpoint=query.get("endpoint") or settings.oss_endpoint,
             oss_from_id=int(query.get("ossFromId", settings.oss_from_id) or settings.oss_from_id),
             length=int(query.get("length", 0) or 0),
             duration=int(float(query.get("duration", 0) or 0)),
             type=query.get("type") or "PIR",
-            pk=query.get("pk") or "",
+            pk="" if converted else (query.get("pk") or ""),
             time=recorded_at,
         )
         db.add(existing)
@@ -243,7 +256,7 @@ def sync_recording(db: SQLSession, query: dict[str, str]) -> Recording:
         existing.length = int(query.get("length", existing.length) or existing.length)
         existing.duration = int(float(query.get("duration", existing.duration) or existing.duration))
         existing.type = query.get("type") or existing.type
-        existing.pk = query.get("pk") or existing.pk
+        existing.pk = "" if converted else (query.get("pk") or existing.pk)
         if existing.time.startswith("1970-01-01"):
             existing.time = recorded_at
 
@@ -251,7 +264,6 @@ def sync_recording(db: SQLSession, query: dict[str, str]) -> Recording:
     # the actual object size is authoritative. This prevents the viewer from
     # waiting for bytes that were never uploaded.
     try:
-        bucket = query.get("bucket") or settings.oss_bucket
         local = _local_path(bucket, _safe_key(file_name))
         if local.is_file() and local.stat().st_size > 0:
             existing.length = local.stat().st_size

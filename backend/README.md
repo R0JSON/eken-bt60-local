@@ -183,6 +183,15 @@ The camera uploads:
 `Recording` rows, and signed GETs are served by the same OSS handler (the
 signature is accepted but not verified).
 
+A background worker (`app/videos.py`) converts uploaded `.ts2` clips to
+H.264/AAC MP4 after the upload has been idle for ~20 s.  It keeps the
+encrypted original under `data/oss/originals/<sn>/<date>/`, writes the MP4
+into the gallery bucket, and updates the `Recording` row.  The gallery API
+only exposes portable extensions, so new clips appear automatically.  The
+worker also handles the camera's all-zero recording key as well as 16-char
+`pk` values.  Tune it with `TS2_SCAN_INTERVAL`, `TS2_SETTLE_SECONDS` and
+`TS2_RETRY_SECONDS`.
+
 For the local Android viewer build, the backend also exposes a direct media
 route that avoids virtual-host OSS names and supports HTTP Range requests:
 

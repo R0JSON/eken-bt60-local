@@ -9,9 +9,10 @@ Run behind Caddy (HTTP :80 / HTTPS :443) and expose:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote
@@ -49,6 +50,7 @@ from .oss import (file_response, handle_oss, reconcile_recordings,
                   record_file_notification, sync_recording)
 from .relay import UdpRelay
 from .security import hash_password, new_pairing_key
+from .videos import conversion_loop
 
 log = logging.getLogger("aiwit.api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -63,11 +65,16 @@ async def lifespan(app: FastAPI):
     await cmd.start()
     app.state.relay = relay
     app.state.cmd = cmd
+    converter = asyncio.create_task(conversion_loop())
+    app.state.converter = converter
     log.info("backend ready: public=%s cmd=%s/%s",
              settings.public_ip, settings.cmd_port, settings.camera_cmd_port)
     try:
         yield
     finally:
+        converter.cancel()
+        with suppress(asyncio.CancelledError):
+            await converter
         await cmd.stop()
         await relay.stop()
 
