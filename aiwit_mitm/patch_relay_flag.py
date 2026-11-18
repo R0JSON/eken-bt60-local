@@ -49,6 +49,10 @@ if [ "$A" != "0" ]; then
   printf '\001' | dd of=/proc/$P/mem bs=1 seek=$((A+0x4044)) count=1 conv=notrunc 2>/dev/null
 fi
 printf '\001\000\000\000' | dd of=/proc/$P/mem bs=1 seek=$((0x16980c)) count=4 conv=notrunc 2>/dev/null
+# Live RTP call site: video_input_cb0 uses FUN_0003a914(6) = H.265.
+# Switch only the RTP sender to H.264 (5), which the viewer's EZMediaUtils
+# decoder supports.  The .ts2 recording path keeps its original codec.
+printf '\005\000\240\343' | dd of=/proc/$P/mem bs=4 count=1 seek=$((0x28298/4)) conv=notrunc 2>/dev/null
 echo RELAYPATCHED
 """
 
