@@ -32,10 +32,9 @@ def cloud_config(*, compact: bool = False) -> dict[str, Any]:
     config: dict[str, Any] = {
         "cmd_servers": [cmd],
         "tcp_servers": [{"ip": host, "port": settings.camera_cmd_port}],
-        # The local viewer uses the plain UDP relay.  Advertising a P2P server
-        # makes ciapp choose its KCP/P2P video path, which the local viewer
-        # does not implement.
-        "p2p_servers": [],
+        # Local P2P rendezvous (aiwit_mitm/p2p_rendezvous.py).  The viewer
+        # is built with aiwitLocal=false so libVCTP2P registers here too.
+        "p2p_servers": [{"ip": host, "port": 37051}],
         "p2p_encrypt_servers": [],
         "stun_servers": [{"ip": host, "port": 3478}],
         "chat_servers": [{"ip": host, "port": 29007}],
@@ -56,8 +55,8 @@ def cloud_config(*, compact: bool = False) -> dict[str, Any]:
             "bucket": settings.oss_bucket,
         },
         "enable_encryption": 0,
-        "enable_encryption2": 1,
-        "enable_tls_encryption": 1,
+        "enable_encryption2": 0,
+        "enable_tls_encryption": 0,
         # The UDP standby path uses plain JSON; the TCP standby path is
         # binary/encrypted by the vendor HZCrypt codec.  Keep the camera on
         # UDP so the local backend can send the wake datagram.

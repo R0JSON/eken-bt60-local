@@ -627,7 +627,7 @@ class CmdServer:
             "relay_type": 0,
             "stream_type": 0,
             "kcp": 1,
-            "p2p": 0,
+            "p2p": 1,
         }
 
     def _build_sync_packet(self, peer: str) -> bytes:
