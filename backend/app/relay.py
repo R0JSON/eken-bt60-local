@@ -41,6 +41,10 @@ KCP_HEADER = struct.Struct("<IBBHIIII")
 KCP_HEADER_SIZE = KCP_HEADER.size
 KCP_WINDOW = 512
 
+# ciapp's VCTP2PFec wrapper: 20-byte header, then the KCP segment.
+FEC_MAGIC = b"\xff\x73\x15\xff"
+FEC_HEADER_SIZE = 20
+
 
 def _xor_decode(data: bytes) -> bytes:
     return bytes(
@@ -87,6 +91,7 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.kcp: dict[tuple[str, int], KcpState] = {}
         self.last_control = 0.0
         self.sync_logged: set[tuple[str, int]] = set()
+        self.fec_logged: set[tuple[str, int]] = set()
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -152,6 +157,46 @@ class RelayProtocol(asyncio.DatagramProtocol):
         except OSError:
             pass
 
+    def _handle_fec(self, data: bytes,
+                    addr: tuple[str, int]) -> None:
+        """Unwrap ciapp's VCTP2PFec packet and process the inner packet.
+
+        FEC header (little-endian):
+          0  magic 0xff1573ff
+          4  group/sequence (high16 = group ID)
+          8  flags
+          10 i (packet index), 11 n (group size), 12 k (data count)
+          13 app_type
+          16 timestamp
+          20 payload (KCP segment or RTP packet)
+        """
+        if len(data) <= FEC_HEADER_SIZE:
+            return
+        i = data[10]
+        k = data[12]
+        payload = data[FEC_HEADER_SIZE:]
+        if addr not in self.fec_logged:
+            self.fec_logged.add(addr)
+            log.info("FEC from camera %s header=%s i=%s n=%s k=%s payload=%s",
+                     addr, data[:FEC_HEADER_SIZE].hex(), i, data[11], k,
+                     payload[:24].hex())
+        # Parity packets are not needed for a lossless LAN stream.
+        if i >= k:
+            return
+        inner = None
+        if self._looks_like_kcp(payload):
+            inner = self._handle_kcp(payload, addr)
+        elif payload[:1] and payload[0] in (0x80, 0x81, 0x82, 0x83):
+            inner = payload
+        if inner:
+            for peer in list(self.peers):
+                if peer == addr:
+                    continue
+                try:
+                    self.transport.sendto(inner, peer)  # type: ignore[union-attr]
+                except OSError:
+                    self.peers.discard(peer)
+
     def _handle_kcp(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
         """ACK a KCP segment and return its payload for the viewer."""
         if len(data) < KCP_HEADER_SIZE:
@@ -196,12 +241,16 @@ class RelayProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if not data:
             return
+        is_fec = data[:4] == FEC_MAGIC
         is_kcp = self._looks_like_kcp(data)
         is_camera = bool(
-            (settings.camera_ip and addr[0] == settings.camera_ip) or is_kcp
+            (settings.camera_ip and addr[0] == settings.camera_ip)
+            or is_kcp or is_fec
         )
         if is_camera:
             self.camera_addr = addr
+        if is_fec:
+            return self._handle_fec(data, addr)
         if not (len(data) > 1 and data[0] == 0x90):
             if is_camera:
                 payload = None
