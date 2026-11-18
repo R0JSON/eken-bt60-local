@@ -84,9 +84,7 @@ class LiveSession(private val context: Context) {
         // un-encrypted handshakes.
         val encrypted = config.p2p_encrypt_servers.isNotEmpty()
         val p2pServers = if (encrypted) config.p2p_encrypt_servers else config.p2p_servers
-        val p2p = p2pServers.firstOrNull() ?: run {
-            Log.e(TAG, "no p2p server in config"); return
-        }
+        val p2p = p2pServers.firstOrNull() ?: HostPort("192.168.1.239", 37051)
         val stun = config.stun_servers.firstOrNull() ?: HostPort("", 0)
 
         // Kick the lib's internal NAT-discovery loop. AIWIT calls this in
@@ -269,7 +267,7 @@ class LiveSession(private val context: Context) {
                 } catch (t: Throwable) {
                     Log.w(TAG, "sync send to $cloudIp:$port failed: ${t.message}")
                 }
-                delay(2000)
+                delay(500)
             }
         }
 
