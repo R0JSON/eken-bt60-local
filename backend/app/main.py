@@ -187,16 +187,17 @@ def list_recordings(session_id: str, date: str, sn: str, a: str = "", b: str = "
         recordings = db.exec(
             select(Recording).where(Recording.device_id == device.id)
         ).all()
-        # date is YYYYMMDD
+        # date is YYYYMMDD.  Return only that day's playable videos; the
+        # camera's proprietary .ts2 files are deliberately excluded because
+        # they need the per-session pk and are not portable to other apps.
         wanted = f"{date[0:4]}-{date[4:6]}-{date[6:8]}" if len(date) == 8 else date
-        items = [recording_to_dict(r, device) for r in recordings
-                 if not wanted or r.time.startswith(wanted)]
-        # The app asks for "today" by default.  After midnight that returns an
-        # empty list even though the camera's last clips are from yesterday, so
-        # fall back to the most recent recordings instead of showing an empty
-        # gallery.
-        if not items:
-            items = [recording_to_dict(r, device) for r in recordings]
+        video_suffixes = (".mp4", ".m4v", ".ts", ".mkv")
+        items = [
+            recording_to_dict(r, device)
+            for r in recordings
+            if (not wanted or r.time.startswith(wanted))
+            and r.file_name.lower().endswith(video_suffixes)
+        ]
         items.sort(key=lambda item: item.get("time", ""), reverse=True)
         return _ok({
             "items": items,
