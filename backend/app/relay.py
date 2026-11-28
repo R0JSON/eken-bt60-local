@@ -628,18 +628,41 @@ class UdpRelay:
             local_addr=("0.0.0.0", port),
         )
 
+    def _camera_control_target(
+        self, session: Session
+    ) -> tuple[asyncio.DatagramTransport | None, tuple[str, int] | None]:
+        """Where ciapp's relay-control JSON must be delivered.
+
+        `check_app_client_count` (0x52550) runs on the camera's speaker
+        receiver thread, which owns the socket that sends the 0x90 sync /
+        listener-heartbeat.  Sending `relay_enable` to the video port does
+        nothing: the camera is not listening there.  Prefer the speak
+        protocol's learned camera address.
+        """
+        video = session.transports[0].get_protocol()
+        speak = (session.transports[1].get_protocol()
+                 if len(session.transports) > 1 else None)
+        target = getattr(speak, "camera_sync_addr", None)
+        if target:
+            return session.transports[1], target
+        target = (getattr(video, "camera_sync_addr", None)
+                  or getattr(video, "camera_addr", None))
+        if target:
+            return session.transports[0], target
+        if settings.camera_ip:
+            return session.transports[0], (settings.camera_ip, session.video_port)
+        return None, None
+
     def send_to_camera(self, peer: str, data: bytes) -> None:
         """Send a viewer NAT-punch/control datagram to the camera."""
         session = self.sessions.get(peer)
-        if session is None or not settings.camera_ip:
+        if session is None:
             return
-        protocol = session.transports[0].get_protocol()
-        target = (getattr(protocol, "camera_sync_addr", None)
-                  or getattr(protocol, "camera_addr", None))
-        if target is None:
-            target = (settings.camera_ip, session.video_port)
+        transport, target = self._camera_control_target(session)
+        if transport is None or target is None:
+            return
         try:
-            session.transports[0].sendto(data, target)
+            transport.sendto(data, target)
         except OSError:
             pass
 
@@ -648,13 +671,11 @@ class UdpRelay:
         session = self.sessions.get(peer)
         if session is None:
             return
-        protocol = session.transports[0].get_protocol()
-        target = (getattr(protocol, "camera_sync_addr", None)
-                  or getattr(protocol, "camera_addr", None))
-        if target is None:
-            target = (settings.camera_ip, session.video_port)
+        transport, target = self._camera_control_target(session)
+        if transport is None or target is None:
+            return
         try:
-            session.transports[0].sendto(relay_control_json(1), target)
+            transport.sendto(relay_control_json(1), target)
         except OSError:
             pass
 
