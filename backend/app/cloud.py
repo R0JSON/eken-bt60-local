@@ -22,16 +22,28 @@ def cloud_config(*, compact: bool = False) -> dict[str, Any]:
     p2p_encrypt_servers/stun_servers. Both point at this backend.
     """
     host = _host()
+    # ciapp stores cmd_servers[0].port verbatim in /etc/ciconfig.ini and
+    # /etc/config_data.dat.  Its own ciconfig format encodes the transport in
+    # the high 16 bits (2 = TLS, 1 = plain TCP), e.g. 0x0222BB for 8891/TLS.
+    # Returning the plain 8888 here made the camera overwrite the correct
+    # ciconfig with 8888 and then try to connect to port 0/8888.
+    # TLS 8891: the camera's connect wrapper is patched to use a blocking
+    # connect (timeout 0), which avoids the EINPROGRESS false failure.
+    cmd_port_encoded = (2 << 16) | settings.cmd_port
+    udp_port_encoded = (1 << 16) | settings.camera_cmd_port
     cmd = {
         "ip": host,
-        "port": 8888,
+        "port": cmd_port_encoded,
         "ssl_port": 8890,
         "tls_port": settings.cmd_port,
         "udp_port": 25050,
     }
     config: dict[str, Any] = {
         "cmd_servers": [cmd],
-        "tcp_servers": [{"ip": host, "port": settings.camera_cmd_port}],
+        # ciapp parses udp_servers[].port into udp_server_port.  Use the same
+        # encoded form (1 = plain TCP, 9307) so it keeps the standby channel.
+        "udp_servers": [{"ip": host, "port": udp_port_encoded}],
+        "tcp_servers": [{"ip": host, "port": udp_port_encoded}],
         # Local P2P rendezvous (aiwit_mitm/p2p_rendezvous.py).  The viewer
         # is built with aiwitLocal=false so libVCTP2P registers here too.
         "p2p_servers": [{"ip": host, "port": 37051}],
@@ -66,7 +78,9 @@ def cloud_config(*, compact: bool = False) -> dict[str, Any]:
         "heartbeat_xor_encryption": 0,
         "is_test": 0,
         "iso_code": settings.iso_code,
-        "sleep_interval": 15,
+        # Bench camera runs on mains power: do not let the idle timer put the
+        # SoC/MCU to sleep while a live preview is being tested.
+        "sleep_interval": 86400,
         "timezone": settings.timezone,
         "current_time": int(datetime.now(timezone.utc).timestamp()),
         "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

@@ -375,9 +375,14 @@ public class a {
                 this.f32172h.add(cVar);
                 this.f32185u++;
             }
-            l();
-            k();
-            this.f32174j.unlock();
+            try {
+                l();
+                k();
+            } catch (Throwable t) {
+                t.printStackTrace();
+            } finally {
+                this.f32174j.unlock();
+            }
             return;
         }
         if (100 == cVar.i()) {
@@ -406,9 +411,14 @@ public class a {
                 this.f32172h.add(cVar);
                 this.f32185u++;
             }
-            q();
-            p();
-            this.f32174j.unlock();
+            try {
+                q();
+                p();
+            } catch (Throwable t) {
+                t.printStackTrace();
+            } finally {
+                this.f32174j.unlock();
+            }
             return;
         }
         if (97 == cVar.i()) {

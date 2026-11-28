@@ -37,13 +37,23 @@ set -u
 
 BIN=/system/bin/ciapp
 [ -f "$BIN" ] || BIN=/usr/bin/ciapp
-PATCHED=/mnt/UDISK/ciapp_patched
+# /mnt/UDISK is only 320 KB; use tmpfs for the patched 1.3 MB binary.
+PATCHED=/tmp/ciapp_patched
 LIVE_ADDR=$((0x5c9cc))
 FILE_OFF=$((0x4c9cc))
 QR_ADDR=$((0x2aa08))
 QR_FILE_OFF=$((0x1aa08))
+# Main loop: skip the 2 s "factory not connect" wait for wakeup_type >= 4.
+# REA: FUN_00016a7c at 0x177b4 (bhi 0x177d4).  On a power-cycle/reconnect
+# boot the camera gives up before Wi-Fi associates, then enters standby.
+FACTORY_ADDR=$((0x177b4))
+FACTORY_FILE_OFF=$((0x77b4))
 WOW_ADDR=$((0x29214))
 WOW_FILE_OFF=$((0x19214))
+# set_other_data_flag(1): sends MCU command 0x1f=1 just before set_wow_info().
+# This is the byte that actually tells the MCU to cut the SoC power.
+OTHER_FLAG_ADDR=$((0x294d0))
+OTHER_FLAG_FILE_OFF=$((0x194d0))
 REBOOT_SOC_ADDR=$((0x29304))
 REBOOT_SOC_FILE_OFF=$((0x19304))
 REBOOT_SYS_ADDR=$((0x293ac))
@@ -140,13 +150,17 @@ patch_live() {
     # NOP the `bhi` at 0x2aa08 so it never expires.
     printf "$QR_PATCH_BYTES" | dd of="/proc/$pid/mem" bs=4 count=1 \
         seek=$((QR_ADDR / 4)) conv=notrunc 2>/dev/null || true
+    # Skip the 2 s factory-timeout check for wakeup_type >= 4.  Without this
+    # a cold/power-cycle boot exits before the XR806 Wi-Fi link is usable.
+    printf "$QR_PATCH_BYTES" | dd of="/proc/$pid/mem" bs=4 count=1 \
+        seek=$((FACTORY_ADDR / 4)) conv=notrunc 2>/dev/null || true
     # Let cmd_server_start keep retrying until the Wi-Fi link is usable.
     printf "$RETRY_PATCH_BYTES" | dd of="/proc/$pid/mem" bs=4 count=1 \
         seek=$((RETRY_ADDR / 4)) conv=notrunc 2>/dev/null || true
     # The PIR wake path ends with set_wow_info() -> MCU standby.  On this
     # firmware every PIR wake can therefore power-cycle the SoC after ~4 s.
     # Disable the MCU sleep/reboot helpers and the fatal reboot handler.
-    for addr in "$WOW_ADDR" "$REBOOT_SOC_ADDR" "$REBOOT_SYS_ADDR" "$FATAL_ADDR"; do
+    for addr in "$WOW_ADDR" "$OTHER_FLAG_ADDR" "$REBOOT_SOC_ADDR" "$REBOOT_SYS_ADDR" "$FATAL_ADDR"; do
         printf "$PATCH_BYTES" | dd of="/proc/$pid/mem" bs=4 count=1 \
             seek=$((addr / 4)) conv=notrunc 2>/dev/null || true
     done
@@ -156,13 +170,20 @@ patch_live() {
         seek=$((0x1736b8 / 4)) conv=notrunc 2>/dev/null || true
     printf "$ZERO_WORD" | dd of="/proc/$pid/mem" bs=4 count=1 \
         seek=$((0x1736bc / 4)) conv=notrunc 2>/dev/null || true
+    # nn_thread_main waits for DAT_001637c8 and gives up after DAT_0015c778 ms.
+    # On the bench the NN/model start can exceed that before the cloud link is
+    # ready, which makes ciapp exit and the MCU sleep.  Extend it for bench use.
+    printf '\377\377\377\177' | dd of="/proc/$pid/mem" bs=4 count=1 \
+        seek=$((0x15c778 / 4)) conv=notrunc 2>/dev/null || true
     say "standby bytes now: $(show_bytes_mem "$pid")"
     say "expected         : 1e ff 2f e1"
     say "QR bytes now     : $(show_qr_bytes_mem "$pid")"
+    say "factory skip     : $(show_word_mem "$pid" "$FACTORY_ADDR")"
     say "expected         : 00 00 a0 e1"
     say "retry cmp        : $(show_word_mem "$pid" "$RETRY_ADDR")"
     say "expected         : 14 00 58 e3"
     say "set_wow_info     : $(show_word_mem "$pid" "$WOW_ADDR")"
+    say "set_other_flag   : $(show_word_mem "$pid" "$OTHER_FLAG_ADDR")"
     say "set_reboot_soc   : $(show_word_mem "$pid" "$REBOOT_SOC_ADDR")"
     say "set_reboot_sys   : $(show_word_mem "$pid" "$REBOOT_SYS_ADDR")"
     say "fatal_reboot     : $(show_word_mem "$pid" "$FATAL_ADDR")"
@@ -179,8 +200,15 @@ patch_persistent() {
     say "patching QR timeout at 0x$(printf '%x' "$QR_FILE_OFF")"
     printf "$QR_PATCH_BYTES" | dd of="$PATCHED" bs=1 seek=$QR_FILE_OFF conv=notrunc 2>/dev/null \
         || die "dd QR patch failed"
+    say "patching factory-timeout skip at 0x$(printf '%x' "$FACTORY_FILE_OFF")"
+    printf "$QR_PATCH_BYTES" | dd of="$PATCHED" bs=1 seek=$FACTORY_FILE_OFF conv=notrunc 2>/dev/null \
+        || die "dd factory patch failed"
+    say "patching retry cmp at 0x4db68"
+    printf "$RETRY_PATCH_BYTES" | dd of="$PATCHED" bs=1 seek=$((0x4db68)) conv=notrunc 2>/dev/null \
+        || die "dd retry patch failed"
     for spec in \
         "$WOW_FILE_OFF:set_wow_info" \
+        "$OTHER_FLAG_FILE_OFF:set_other_data_flag" \
         "$REBOOT_SOC_FILE_OFF:set_reboot_soc" \
         "$REBOOT_SYS_FILE_OFF:set_reboot_sys" \
         "$FATAL_FILE_OFF:fatal_reboot"; do

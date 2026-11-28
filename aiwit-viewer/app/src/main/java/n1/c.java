@@ -152,7 +152,10 @@ public class c {
                 cVar.r(bArr3);
             } else {
                 try {
-                    byte[] bArrDecryptAESData = EZMediaUtils.decryptAESData(bArr3, str, cVar.n());
+                    byte[] bArrDecryptAESData = PkAes.decrypt(bArr3, str, cVar.n());
+                    if (bArrDecryptAESData == null) {
+                        bArrDecryptAESData = EZMediaUtils.decryptAESData(bArr3, str, cVar.n());
+                    }
                     cVar.r(bArrDecryptAESData);
                     if (cVar.f32197d == 95) {
                         JSONObject jSONObject = new JSONObject(new String(bArrDecryptAESData).replace("\\\"", "'"));

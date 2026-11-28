@@ -37,9 +37,14 @@ IKCP_CMD_PUSH = 81
 IKCP_CMD_ACK = 82
 IKCP_CMD_WASK = 83
 IKCP_CMD_WINS = 84
+IKCP_CMD_NACK = 85
 KCP_HEADER = struct.Struct("<IBBHIIII")
 KCP_HEADER_SIZE = KCP_HEADER.size
 KCP_WINDOW = 512
+# How long to wait for a retransmitted segment before skipping the hole.
+# KCP needs to see the gap closed by a retransmission; skipping early makes
+# the sender believe the hole was received and triggers a resend storm.
+KCP_GAP_TIMEOUT = 2.0
 
 # ciapp's VCTP2PFec wrapper: 20-byte header, then the KCP segment.
 FEC_MAGIC = b"\xff\x73\x15\xff"
@@ -63,7 +68,7 @@ def relay_control_json(clients: int = 1) -> bytes:
         {
             "clients_cnt": clients,
             "relay_enable": 1,
-            "video_recv_rate": 1000.0,
+            "video_recv_rate": 0.0,
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -71,13 +76,26 @@ def relay_control_json(clients: int = 1) -> bytes:
 
 @dataclass
 class KcpState:
-    """Minimal receive-side KCP state for one camera endpoint."""
+    """Receive-side KCP state for one camera endpoint.
+
+    Delivery to the viewer must be in order: an HEVC access unit is spread
+    over many RTP packets, and decoding it with a hole produces the gray
+    concealment frame.  KCP itself is reliable, so the relay only advances
+    `una` over contiguous segments and lets the camera retransmit the gaps.
+    """
 
     conv: int = 0
     next_sn: int = 0
     packets: int = 0
     forwarded: int = 0
     logged: bool = False
+    started: bool = False
+    pending: dict[int, bytes] = field(default_factory=dict)
+    gap_since: float = 0.0
+    gap_skips: int = 0
+    retransmits: int = 0
+    last_nack: float = 0.0
+    nacks: int = 0
 
 
 class RelayProtocol(asyncio.DatagramProtocol):
@@ -88,6 +106,9 @@ class RelayProtocol(asyncio.DatagramProtocol):
         # Camera's observed source address.  ciapp binds an ephemeral port,
         # not `video_port`; replies must go to the address it sent from.
         self.camera_addr: tuple[str, int] | None = None
+        # ciapp's relay-control socket (the source of its 0x90 cmd:sync).
+        # This can differ from the KCP/RTP source port.
+        self.camera_sync_addr: tuple[str, int] | None = None
         self.kcp: dict[tuple[str, int], KcpState] = {}
         self.last_control = 0.0
         self.sync_logged: set[tuple[str, int]] = set()
@@ -95,6 +116,16 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.fec_logged: set[tuple[str, int]] = set()
         self.fec_forward_logged: set[tuple[str, int]] = set()
         self.sync_raw_logged: set[tuple[str, int]] = set()
+        # Last RTP packets seen from the camera, replayed to a viewer that
+        # sends its first sync just after the camera's initial FEC burst.
+        self.rtp_cache: list[bytes] = []
+        self.last_replay = 0.0
+        self.cache_start = 0.0
+        # Diagnostics: which camera sockets feed video, and the RTP identity
+        # (sequence/SSRC) of each forwarded payload.
+        self.rx_sources: dict[tuple[str, int], int] = {}
+        self.samples: dict[tuple[str, int], int] = {}
+        self.rx_total = 0
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -131,6 +162,31 @@ class RelayProtocol(asyncio.DatagramProtocol):
             return False
         return length <= len(data) - KCP_HEADER_SIZE
 
+    def _dump_rtp(self) -> None:
+        """Persist the most recent camera RTP packets for offline analysis."""
+        try:
+            path = settings.data_dir / "rtp_dump.bin"
+            with path.open("wb") as fh:
+                for packet in self.rtp_cache[-256:]:
+                    fh.write(struct.pack("<I", len(packet)))
+                    fh.write(packet)
+        except OSError:
+            pass
+
+    def _sample_payload(self, addr: tuple[str, int], tag: str,
+                        payload: bytes) -> None:
+        self.rx_sources[addr] = self.rx_sources.get(addr, 0) + 1
+        self.rx_total += 1
+        seen = self.samples.get(addr, 0)
+        if seen < 4 and payload[:1] and payload[0] == 0x80:
+            self.samples[addr] = seen + 1
+            seq = int.from_bytes(payload[2:4], "big")
+            ssrc = int.from_bytes(payload[8:12], "big")
+            log.info("RX sample %s src=%s len=%s seq=%s ssrc=%08x type=%s",
+                     tag, addr, len(payload), seq, ssrc, payload[1] & 0x7f)
+        if self.rx_total % 1000 == 0:
+            log.info("RX sources total=%s %s", self.rx_total, self.rx_sources)
+
     def _handle_camera_sync(self, data: bytes, addr: tuple[str, int]) -> None:
         """Decode the camera's 0x90-wrapped cmd:sync and answer it."""
         try:
@@ -143,11 +199,34 @@ class RelayProtocol(asyncio.DatagramProtocol):
             if addr not in self.viewer_logged:
                 self.viewer_logged.add(addr)
                 log.info("viewer sync from %s", addr)
+            now = time.monotonic()
+            if (self.rtp_cache and now - self.last_replay >= 0.5
+                    and now - self.cache_start < 5.0):
+                self.last_replay = now
+                replay = self.rtp_cache[-96:]
+                types = []
+                for packet in replay:
+                    if len(packet) > 1:
+                        types.append(packet[1] & 0x7f)
+                log.info("relay :%s replay %d fresh RTP to %s types=%s",
+                         self.port, len(replay), addr, types[-8:])
+                self._dump_rtp()
+                for packet in replay:
+                    try:
+                        self.transport.sendto(packet, addr)  # type: ignore[union-attr]
+                    except OSError:
+                        break
             return
         if not (int(msg.get("from", 0)) == 3 or msg.get("peer") == "APP"):
             return
+        self.camera_sync_addr = addr
         if addr not in self.sync_logged:
             self.sync_logged.add(addr)
+            # New camera relay session: start a fresh cache so the viewer gets
+            # this session's VPS/SPS/PPS + IDR, never packets from an old key.
+            self.rtp_cache.clear()
+            self.cache_start = time.monotonic()
+            self.last_replay = 0.0
             log.info("camera relay sync from %s (%s); enabling relay/KCP",
                      addr, msg.get("udid", "?"))
         self._send_relay_control(addr)
@@ -162,6 +241,25 @@ class RelayProtocol(asyncio.DatagramProtocol):
                               sn, una, 0)
         try:
             self.transport.sendto(ack, addr)
+        except OSError:
+            pass
+
+    def _send_nack(self, addr: tuple[str, int], conv: int,
+                   una: int, max_sn: int) -> None:
+        """Ask ciapp's nodelay KCP sender to retransmit `una`.
+
+        The vendor's ikcp_input in nodelay mode ignores ACKs and handles
+        cmd 85 (IKCP_CMD_NACK) by moving the segment with `sn == una` from
+        its send queue back to the send buffer.
+        """
+        if self.transport is None:
+            return
+        ts = int(time.time() * 1000) & 0xFFFFFFFF
+        ahead = max(0, max_sn - una) & 0xFFFFFFFF
+        nack = KCP_HEADER.pack(conv, IKCP_CMD_NACK, 0, KCP_WINDOW, ts,
+                               ahead, una, 0)
+        try:
+            self.transport.sendto(nack, addr)
         except OSError:
             pass
 
@@ -183,6 +281,7 @@ class RelayProtocol(asyncio.DatagramProtocol):
         i = data[10]
         k = data[12]
         payload = data[FEC_HEADER_SIZE:]
+        self._sample_payload(addr, "fec", payload)
         if addr not in self.fec_logged:
             self.fec_logged.add(addr)
             log.info("FEC from camera %s header=%s i=%s n=%s k=%s payload=%s",
@@ -191,12 +290,15 @@ class RelayProtocol(asyncio.DatagramProtocol):
         # Parity packets are not needed for a lossless LAN stream.
         if i >= k:
             return
-        inner = None
+        inners: list[bytes] = []
         if self._looks_like_kcp(payload):
-            inner = self._handle_kcp(payload, addr)
+            inners = self._handle_kcp(payload, addr)
         elif payload[:1] and payload[0] in (0x80, 0x81, 0x82, 0x83):
-            inner = payload
-        if inner:
+            inners = [payload]
+        for inner in inners:
+            self.rtp_cache.append(inner)
+            while len(self.rtp_cache) > 256:
+                self.rtp_cache.pop(0)
             if addr not in self.fec_forward_logged:
                 self.fec_forward_logged.add(addr)
                 log.info("FEC forward peers=%s payload_first=%s",
@@ -209,33 +311,53 @@ class RelayProtocol(asyncio.DatagramProtocol):
                 except OSError:
                     self.peers.discard(peer)
 
-    def _handle_kcp(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
-        """ACK a KCP segment and return its payload for the viewer."""
+    def _handle_kcp(self, data: bytes,
+                    addr: tuple[str, int]) -> list[bytes]:
+        """ACK a KCP segment and return payloads ready for the viewer.
+
+        Out-of-order segments are buffered.  Payloads are released strictly in
+        KCP sequence order so the viewer's HEVC access units are assembled from
+        a contiguous RTP stream.  `una` only covers contiguous segments; the
+        camera's KCP stack retransmits the holes.
+        """
         if len(data) < KCP_HEADER_SIZE:
-            return None
+            return []
         try:
             conv, cmd, frg, wnd, ts, sn, una, length = KCP_HEADER.unpack_from(data)
         except struct.error:
-            return None
+            return []
         if length > len(data) - KCP_HEADER_SIZE:
-            return None
+            return []
         payload = data[KCP_HEADER_SIZE:KCP_HEADER_SIZE + length]
+        self._sample_payload(addr, "kcp", payload)
         state = self.kcp.setdefault(addr, KcpState(conv=conv))
         state.conv = conv
         state.packets += 1
 
         if cmd == IKCP_CMD_PUSH:
-            # ACK immediately; the camera's send queue blocks when no ACKs
-            # arrive.  `una=sn+1` frees this segment on the sender.
-            self._send_ack(addr, conv, sn, sn + 1)
+            if state.packets and state.packets % 500 == 0:
+                log.info("KCP stats %s pkts=%s fwd=%s rtx=%s nack=%s skips=%s pending=%s",
+                         addr, state.packets, state.forwarded,
+                         state.retransmits, state.nacks, state.gap_skips,
+                         len(state.pending))
+            if not state.started:
+                state.started = True
+                state.next_sn = sn
             if not state.logged:
                 state.logged = True
                 log.info("KCP from camera %s conv=%s first sn=%s len=%s",
                          addr, conv, sn, length)
+            if sn < state.next_sn:
+                # Retransmit of a segment already delivered (or a duplicate).
+                state.retransmits += 1
+                self._send_ack(addr, conv, sn, state.next_sn)
+                return []
             if payload:
-                state.forwarded += 1
-                return payload
-        elif cmd == IKCP_CMD_WASK:
+                state.pending[sn] = payload
+            # ACK the segment but keep `una` at the first hole so KCP resends.
+            self._send_ack(addr, conv, sn, state.next_sn)
+            return self._drain_kcp(addr, state)
+        if cmd == IKCP_CMD_WASK:
             # Window probe: answer with WINS.
             if self.transport is not None:
                 ts2 = int(time.time() * 1000) & 0xFFFFFFFF
@@ -248,7 +370,44 @@ class RelayProtocol(asyncio.DatagramProtocol):
         elif cmd == IKCP_CMD_ACK:
             # We only send control JSON (not KCP data), so nothing to free.
             pass
-        return None
+        return []
+
+    def _drain_kcp(self, addr: tuple[str, int],
+                   state: KcpState) -> list[bytes]:
+        """Release contiguous buffered payloads, with a bounded gap wait."""
+        if state.pending and state.next_sn not in state.pending:
+            now = time.monotonic()
+            if not state.gap_since:
+                state.gap_since = now
+            # ciapp runs KCP with nodelay=1: its sender ignores ACKs and
+            # relies on receiver NACKs.  Ask for the missing segment
+            # explicitly (cmd 85, `una` carries the wanted sn).
+            if now - state.last_nack >= 0.10:
+                state.last_nack = now
+                state.nacks += 1
+                self._send_nack(addr, state.conv, state.next_sn,
+                                max(state.pending))
+            if now - state.gap_since >= KCP_GAP_TIMEOUT:
+                # The retransmission never came: skip to the oldest held
+                # segment so playback resumes.  The viewer will see an RTP
+                # sequence jump and drop the damaged access unit.
+                state.next_sn = min(state.pending)
+                state.gap_skips += 1
+                state.gap_since = 0.0
+                log.warning("KCP gap skip -> sn=%s on %s (skips=%s)",
+                            state.next_sn, addr, state.gap_skips)
+        out: list[bytes] = []
+        while state.next_sn in state.pending:
+            out.append(state.pending.pop(state.next_sn))
+            state.next_sn += 1
+        if out:
+            state.gap_since = 0.0
+            state.forwarded += len(out)
+        while len(state.pending) > KCP_WINDOW:
+            oldest = min(state.pending)
+            state.pending.pop(oldest, None)
+            state.next_sn = oldest + 1
+        return out
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if not data:
@@ -265,13 +424,16 @@ class RelayProtocol(asyncio.DatagramProtocol):
             return self._handle_fec(data, addr)
         if not (len(data) > 1 and data[0] == 0x90):
             if is_camera:
-                payload = None
+                payloads: list[bytes] = []
                 if is_kcp:
-                    payload = self._handle_kcp(data, addr)
+                    payloads = self._handle_kcp(data, addr)
                 elif data[0] in (0x80, 0x81, 0x82, 0x83):
                     # Plain RTP fallback (relay mode disabled).
-                    payload = data
-                if payload:
+                    payloads = [data]
+                for payload in payloads:
+                    self.rtp_cache.append(payload)
+                    while len(self.rtp_cache) > 256:
+                        self.rtp_cache.pop(0)
                     # Camera -> viewer: KCP carries a complete RTP packet.
                     for peer in list(self.peers):
                         if peer == addr:
@@ -280,6 +442,7 @@ class RelayProtocol(asyncio.DatagramProtocol):
                             self.transport.sendto(payload, peer)  # type: ignore[union-attr]
                         except OSError:
                             self.peers.discard(peer)
+                if payloads:
                     return
             log.info("relay :%s RX %s len=%s first=%s",
                      self.port, addr, len(data), data[:8].hex())
@@ -301,10 +464,15 @@ class RelayProtocol(asyncio.DatagramProtocol):
                 # Also forward the punch to the camera's RTP socket.  ciapp
                 # waits for the viewer's sync before it starts sending RTP
                 # when it is behind the local relay.
-                if settings.camera_ip:
-                    self.transport.sendto(
-                        data, (settings.camera_ip, self.port)
-                    )
+                targets: set[tuple[str, int]] = set()
+                if self.camera_sync_addr:
+                    targets.add(self.camera_sync_addr)
+                if self.camera_addr:
+                    targets.add(self.camera_addr)
+                if not targets and settings.camera_ip:
+                    targets.add((settings.camera_ip, self.port))
+                for target in targets:
+                    self.transport.sendto(data, target)
             except OSError:
                 pass
             return
@@ -389,7 +557,8 @@ class UdpRelay:
         if session is None or not settings.camera_ip:
             return
         protocol = session.transports[0].get_protocol()
-        target = getattr(protocol, "camera_addr", None)
+        target = (getattr(protocol, "camera_sync_addr", None)
+                  or getattr(protocol, "camera_addr", None))
         if target is None:
             target = (settings.camera_ip, session.video_port)
         try:
@@ -403,7 +572,8 @@ class UdpRelay:
         if session is None:
             return
         protocol = session.transports[0].get_protocol()
-        target = getattr(protocol, "camera_addr", None)
+        target = (getattr(protocol, "camera_sync_addr", None)
+                  or getattr(protocol, "camera_addr", None))
         if target is None:
             target = (settings.camera_ip, session.video_port)
         try:

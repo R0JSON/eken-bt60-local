@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import ssl
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -316,6 +317,10 @@ class CmdServer:
         if cmd in ("device-login", "device-heartbeat", "device-state",
                    "led-info", "device-online", "device-register"):
             client.role = "camera"
+            if client.channel == "keepalive":
+                client.channel = "cmd"
+                log.info("camera %s: plain 9307 connection promoted to command channel",
+                         client.address)
             udid = str(msg.get("udid") or msg.get("sn") or client.udid)
             if udid:
                 client.udid = udid
@@ -490,6 +495,10 @@ class CmdServer:
             self._touch_device(uid, msg)
         if what == 131073:  # device login / first message after connect
             log.info("camera command channel logged in: %s", peer or "?")
+            if client.channel == "keepalive":
+                client.channel = "cmd"
+                log.info("camera %s: plain 9307 login promoted to command channel",
+                         client.address)
             if client.channel == "cmd":
                 had_pending = peer in self.pending_preview
                 await self._deliver_pending_preview(client)
@@ -526,6 +535,26 @@ class CmdServer:
         if client.channel == "cmd" and peer in self.pending_preview:
             await self._deliver_pending_preview(client)
 
+    def _load_last_pk(self, peer: str) -> str:
+        """Reuse the camera's last session key when possible.
+
+        The camera starts encoding before/while applying a newly delivered
+        `pk`, so the first RTP packets after a new preview-start can still be
+        encrypted with the previous key.  Reusing the persisted key across
+        backend/app restarts keeps the viewer aligned with the camera.
+        """
+        try:
+            path = settings.data_dir / "last_pk.json"
+            data = json.loads(path.read_text() or "{}")
+            entry = data.get(peer) or {}
+            pk = str(entry.get("pk", ""))
+            ts = int(entry.get("ts", 0))
+            if len(pk) == 8 and (time.time() - ts) < 6 * 3600:
+                return pk
+        except (OSError, ValueError, TypeError):
+            pass
+        return ""
+
     async def _ensure_session(self, peer: str) -> dict[str, Any]:
         self._cancel_release(peer)
         session = self.sessions.get(peer)
@@ -534,7 +563,7 @@ class CmdServer:
         video_port, speak_port = await self.relay.allocate(peer)
         session = {
             "peer": peer,
-            "pk": new_pk(),
+            "pk": self._load_last_pk(peer) or new_pk(),
             "ip": settings.public_ip,
             "video_port": video_port,
             "audio_port": video_port,
