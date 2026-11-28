@@ -1,8 +1,14 @@
 package com.the412banner.aiwitviewer
 
+import android.Manifest
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.widget.Toast
@@ -46,6 +52,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var live: LiveSession
     private val messaging = CloudMessagingClient()
 
+    private val toneReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val sn = intent?.getStringExtra("sn") ?: return
+            val on = intent?.getBooleanExtra("on", true) ?: true
+            live.startTestTone(sn, on)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         creds = CredentialStore(this)
@@ -53,6 +67,17 @@ class MainActivity : ComponentActivity() {
         val appSn = creds.appSn ?: "APK_${UUID.randomUUID()}".also { creds.appSn = it }
         client = AiwitClient(appSn)
         live = LiveSession(applicationContext)
+        val toneFilter = IntentFilter("com.the412banner.aiwitviewer.TEST_TONE")
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(toneReceiver, toneFilter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(toneReceiver, toneFilter)
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+        }
 
         // Connect the diagnostic messaging client as soon as we have a session.
         // It logs everything to logcat under the "CloudMsg" tag so we can
@@ -252,6 +277,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onSnapshot = { snapshotPlaceholder(current) },
                     onRequestRename = { renameTarget = current },
+                    onTalkbackChanged = { active ->
+                        live.setTalkback(current.device_sn, active)
+                    },
                     onSwitchCamera = {
                         if (devices.isNotEmpty()) {
                             val idx = devices.indexOfFirst { it.device_sn == current.device_sn }
@@ -429,6 +457,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(toneReceiver) } catch (_: Throwable) {}
         super.onDestroy()
         messaging.close()
     }

@@ -63,6 +63,7 @@ class LiveSession(private val context: Context) {
     // access-unit assembly keyed by the RTP timestamp.
     private val hevcParams = mutableMapOf<String, MutableMap<Int, ByteArray>>()
     private val hevcDecoders = mutableMapOf<String, HevcDecoder>()
+    private val audioPlayers = mutableMapOf<String, AacAudioPlayer>()
     private val fuBuffer = mutableMapOf<String, ByteArrayOutputStream>()
     private val auBuffer = mutableMapOf<String, ByteArrayOutputStream>()
     private val auTs = mutableMapOf<String, Long>()
@@ -198,7 +199,11 @@ class LiveSession(private val context: Context) {
     private val udpReceiverNet = mutableMapOf<String, Long>()
     private val udpEperm = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val seenSeqs = mutableMapOf<String, MutableSet<Int>>()
+    private val seenAudioSeqs = mutableMapOf<String, MutableSet<Int>>()
     private val lastVideoSeq = mutableMapOf<String, Int>()
+    private val relayIpByDevice = mutableMapOf<String, String>()
+    private val speakPortByDevice = mutableMapOf<String, Int>()
+    private val talkbackSenders = mutableMapOf<String, TalkbackSender>()
 
     /**
      * Hand off the cmd-server's `wakeup`/`preview-start` reply. The reply
@@ -213,6 +218,8 @@ class LiveSession(private val context: Context) {
         activeDeviceSn = deviceSn
         activePk = pk
         pkByDevice[deviceSn] = pk
+        relayIpByDevice[deviceSn] = cloudIp
+        if (speakPort > 0) speakPortByDevice[deviceSn] = speakPort
         val hist = pkHistory.getOrPut(deviceSn) { mutableListOf() }
         if (pk !in hist) hist.add(0, pk)
         while (hist.size > 4) hist.removeAt(hist.lastIndex)
@@ -267,7 +274,44 @@ class LiveSession(private val context: Context) {
         }
     }
 
+    /**
+     * Push-to-talk.  The vendor app sends G.711A RTP (PT 107, plaintext)
+     * to the relay's speak port; the relay forwards it to the camera.
+     */
+    fun setTalkback(deviceSn: String, active: Boolean) {
+        if (!active) {
+            talkbackSenders.remove(deviceSn)?.stop()
+            return
+        }
+        val ip = relayIpByDevice[deviceSn]
+        val port = speakPortByDevice[deviceSn] ?: 0
+        if (ip.isNullOrBlank() || port <= 0) {
+            Log.w(TAG, "talkback requested before preview-start for $deviceSn")
+            return
+        }
+        if (talkbackSenders[deviceSn]?.isRunning == true) return
+        val sender = TalkbackSender(ip, port)
+        talkbackSenders[deviceSn] = sender
+        sender.start()
+    }
+
+    /** Test helper: emit a 1 kHz tone instead of microphone audio. */
+    fun startTestTone(deviceSn: String, active: Boolean) {
+        talkbackSenders.remove(deviceSn)?.stop()
+        if (!active) return
+        val ip = relayIpByDevice[deviceSn]
+        val port = speakPortByDevice[deviceSn] ?: 0
+        if (ip.isNullOrBlank() || port <= 0) {
+            Log.w(TAG, "test tone requested before preview-start for $deviceSn")
+            return
+        }
+        val sender = TalkbackSender(ip, port, testTone = true)
+        talkbackSenders[deviceSn] = sender
+        sender.start()
+    }
+
     fun stop(deviceSn: String) {
+        talkbackSenders.remove(deviceSn)?.stop()
         pollerJobs.remove(deviceSn)?.cancel()
         connectJobs.remove(deviceSn)?.cancel()
         udpReceiverJobs.remove(deviceSn)?.cancel()
@@ -277,6 +321,7 @@ class LiveSession(private val context: Context) {
         seenSeqs.remove(deviceSn)
         lastVideoSeq.remove(deviceSn)
         hevcDecoders.remove(deviceSn)?.release()
+        audioPlayers.remove(deviceSn)?.release()
         if (!BuildConfig.AIWIT_LOCAL_BACKEND) {
             try { P2PSession.getInstance(context).disconnectToPeer(deviceSn) } catch (_: Throwable) {}
         }
@@ -295,6 +340,7 @@ class LiveSession(private val context: Context) {
         lastVideoSeq.remove(deviceSn)
         hevcParams.remove(deviceSn)
         needKeyframe.remove(deviceSn)
+        seenAudioSeqs.remove(deviceSn)
     }
 
     private fun dropPendingAccessUnit(deviceSn: String) {
@@ -450,18 +496,27 @@ class LiveSession(private val context: Context) {
                     rtpNull.incrementAndGet()
                 } else {
                     rtpParsed.incrementAndGet()
+                    val frameType = try { frame.i() } catch (_: Throwable) { -1 }
+                    val isAudio = frameType == 97 || frameType == 95 || frameType == 105
                     val seq = try { frame.m() } catch (_: Throwable) { -1 }
                     if (seq >= 0) {
-                        val seen = seenSeqs.getOrPut(deviceSn) { mutableSetOf() }
+                        // Audio and video have independent RTP sequence spaces.
+                        val seen = (if (isAudio) seenAudioSeqs else seenSeqs)
+                            .getOrPut(deviceSn) { mutableSetOf() }
                         if (!seen.add(seq)) {
                             // A second receiver loop received the same packet.
                             continue
                         }
                         if (seen.size > 2048) seen.clear()
                     }
-                    val frameType = try { frame.i() } catch (_: Throwable) { -1 }
                     if (frameType == 96 || frameType == 100) {
                         decodeDirect(deviceSn, frame, frameType)
+                    } else if (isAudio) {
+                        val p = try { frame.l() } catch (_: Throwable) { null }
+                        if (p != null && p.isNotEmpty()) {
+                            audioPlayers.getOrPut(deviceSn) { AacAudioPlayer() }
+                                .submit(p)
+                        }
                     }
                 }
                 val now = System.currentTimeMillis()

@@ -126,6 +126,14 @@ class RelayProtocol(asyncio.DatagramProtocol):
         self.rx_sources: dict[tuple[str, int], int] = {}
         self.samples: dict[tuple[str, int], int] = {}
         self.rx_total = 0
+        # On the speak port: the video protocol whose camera_addr/camera_sync_addr
+        # tells us where to deliver viewer talkback audio.
+        self.audio_peer: RelayProtocol | None = None
+        self.audio_forward_logged = False
+        self.audio_packets = 0
+        self.audio_sync_logged = False
+        self.speaker_logged = False
+        self.audio_wait_logged = False
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -409,9 +417,74 @@ class RelayProtocol(asyncio.DatagramProtocol):
             state.next_sn = oldest + 1
         return out
 
+    def _handle_speak(self, data: bytes, addr: tuple[str, int]) -> None:
+        """Relay the camera's speaker channel.
+
+        The camera's talkback receiver (`thread_rtp_recv_main` 0x5288c) owns an
+        unbound UDP socket.  Its first `sendto` is the 0x90 `cmd:sync` with
+        `from=3`; that source address is the *only* place talkback RTP can be
+        delivered.  Learn it here instead of using the video protocol's
+        camera_addr (which is the KCP socket and is not the speaker).
+        """
+        if data[:1] == b"\x90":
+            try:
+                msg = json.loads(_xor_decode(data[12:]).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                msg = {}
+            # The camera's speaker thread is the only 0x90 sender.  Before it
+            # is armed it sends cmd:"sync" from:3 every 100 ms; afterwards it
+            # sends cmd:"listener-heartbeat" every 5 s.  Learn from both.
+            from_camera = bool(
+                (settings.camera_ip and addr[0] == settings.camera_ip)
+                or int(msg.get("from", 0)) == 3
+                or msg.get("cmd") == "listener-heartbeat"
+            )
+            if from_camera:
+                self.camera_sync_addr = addr
+                if not self.speaker_logged:
+                    self.speaker_logged = True
+                    log.info("speaker socket from camera %s (%s)",
+                             addr, msg.get("cmd", "?"))
+                return
+        if settings.camera_ip and addr[0] == settings.camera_ip:
+            # Camera-originated RTCP/etc. on the speaker port: no viewer needs it.
+            return
+        target = self.camera_sync_addr
+        if target is None:
+            if not self.audio_wait_logged:
+                self.audio_wait_logged = True
+                log.info("speaker target unknown; dropping talkback from %s", addr)
+            return
+        if self.transport is None:
+            return
+        if data[:1] in (b"\x80", b"\x81", b"\x82", b"\x83"):
+            self.audio_packets += 1
+            if self.audio_packets in (1, 100):
+                try:
+                    (settings.data_dir / "amr_frame.bin").write_bytes(data[12:])
+                    log.info("dumped AMR frame %s len=%s",
+                             self.audio_packets, len(data) - 12)
+                except OSError:
+                    pass
+            if self.audio_packets <= 3 or self.audio_packets % 500 == 0:
+                log.info("audio RTP %s -> %s len=%s seq=%s pt=%s pkts=%s",
+                         addr, target, len(data),
+                         int.from_bytes(data[2:4], "big"),
+                         data[1] & 0x7f, self.audio_packets)
+        elif not self.audio_sync_logged:
+            self.audio_sync_logged = True
+            log.info("audio sync/control %s -> %s len=%s first=%s",
+                     addr, target, len(data), data[:8].hex())
+        try:
+            self.transport.sendto(data, target)
+        except OSError as exc:
+            log.warning("audio forward error %s -> %s: %s", addr, target, exc)
+
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if not data:
             return
+        if self.audio_peer is not None:
+            return self._handle_speak(data, addr)
         is_fec = data[:4] == FEC_MAGIC
         is_kcp = self._looks_like_kcp(data)
         is_camera = bool(
@@ -533,6 +606,10 @@ class UdpRelay:
             except OSError:
                 continue
             self.used.update((video, speak))
+            video_proto = vt.get_protocol()
+            speak_proto = st.get_protocol()
+            if isinstance(speak_proto, RelayProtocol):
+                speak_proto.audio_peer = video_proto  # type: ignore[assignment]
             session = Session(peer=peer, video_port=video, speak_port=speak,
                               transports=[vt, st])
             self.sessions[peer] = session

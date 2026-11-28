@@ -54,6 +54,7 @@ fun CameraDetailScreen(
     onSnapshot: () -> Unit,
     onRequestRename: () -> Unit,
     onSwitchCamera: () -> Unit,
+    onTalkbackChanged: (Boolean) -> Unit = {},
 ) {
     val frame by liveFrame.collectAsState()
     var volumeOn by remember { mutableStateOf(false) }
@@ -176,7 +177,10 @@ fun CameraDetailScreen(
             // Push-to-talk
             PushToTalk(
                 active = pttActive,
-                onPressChanged = { pttActive = it },
+                onPressChanged = {
+                    pttActive = it
+                    onTalkbackChanged(it)
+                },
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
                     .padding(bottom = 32.dp),
