@@ -606,6 +606,17 @@ class CmdServer:
                 **base,
             })
 
+    def _camera_start_payload(self, peer: str,
+                              session: dict[str, Any]) -> dict[str, Any]:
+        """Vendor `131091`: same relay tuple as 131090, different `what`.
+
+        The camera's 131091 handler tail enables the relay and invokes the
+        common-stream start path; 131090 alone only programs existing senders.
+        """
+        payload = self._camera_preview_payload(peer, session)
+        payload["what"] = 131091
+        return payload
+
     def _camera_preview_payload(self, peer: str,
                                 session: dict[str, Any]) -> dict[str, Any]:
         """Camera-side preview command.
@@ -756,14 +767,19 @@ class CmdServer:
         if camera is not None and camera.channel == "cmd":
             await self._send(camera,
                              self._camera_preview_payload(peer, session))
-            # The vendor cloud follows 131090 with 131093; ciapp uses it to
-            # mark the relay client as ready before RTP frames are queued.
+            # Vendor sequence: 131090 (configure relay tuple) -> 131091
+            # (start audio/relay, same full tuple) -> 131093 -> 131090 again
+            # so the senders created by 131091 get their destination.
+            await self._send(camera, self._camera_start_payload(peer, session))
             await self._send(camera, {
                 "what": 131093,
                 "uid": peer,
                 "pk": session.get("pk", ""),
                 "ret": 0,
             })
+            await asyncio.sleep(0.1)
+            await self._send(camera,
+                             self._camera_preview_payload(peer, session))
             log.info("camera %s: sent preview-start (what=131090) + 131093 %s",
                      peer, session)
             task = self.preview_tasks.get(peer)
@@ -785,17 +801,24 @@ class CmdServer:
         # sends the same relay parameters that the app receives in `wakeup`.
         request = self._camera_preview_payload(peer, payload)
         await self._send(client, request)
+        await self._send(client, self._camera_start_payload(peer, payload))
         await self._send(client, {
             "what": 131093,
             "uid": peer,
             "pk": payload.get("pk", ""),
             "ret": 0,
         })
+        await asyncio.sleep(0.1)
+        await self._send(client, request)
         log.info("camera %s: sent preview-start (what=131090/131093) %s",
                  peer, request)
 
     def _touch_device(self, sn_or_udid: str, msg: dict[str, Any]) -> None:
         if not sn_or_udid:
+            return
+        # Test/app identifiers are not cameras.  They used to create phantom
+        # rows in `device`, which the app listed as extra "Camera" entries.
+        if sn_or_udid.upper() == "TEST" or sn_or_udid.upper().startswith("APK_"):
             return
         with db_session() as db:
             device = get_device_by_udid(db, sn_or_udid) or get_device_by_sn(db, sn_or_udid)

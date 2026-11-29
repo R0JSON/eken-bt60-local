@@ -514,7 +514,13 @@ class LiveSession(private val context: Context) {
                     } else if (isAudio) {
                         val p = try { frame.l() } catch (_: Throwable) { null }
                         if (p != null && p.isNotEmpty()) {
-                            audioPlayers.getOrPut(deviceSn) { AacAudioPlayer() }
+                            audioPlayers.getOrPut(deviceSn) {
+                                AacAudioPlayer(
+                                    context.getExternalFilesDir(null)?.let {
+                                        java.io.File(it, "aac_live.pcm")
+                                    }
+                                )
+                            }
                                 .submit(p)
                         }
                     }

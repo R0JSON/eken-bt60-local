@@ -18,9 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * mono, 1024 samples = 64 ms).  MediaCodec wants raw AAC plus an
  * AudioSpecificConfig, so the ADTS header is parsed and stripped here.
  */
-class AacAudioPlayer {
+class AacAudioPlayer(private val dumpFile: java.io.File? = null) {
     private val running = AtomicBoolean(false)
     private val queue = LinkedBlockingQueue<ByteArray>(48)
+    private var dumpStream: java.io.FileOutputStream? = null
+    private var dumpBytes = 0L
     private var thread: Thread? = null
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
@@ -147,6 +149,24 @@ class AacAudioPlayer {
                         bb.position(info.offset)
                         bb.get(pcm)
                         track?.write(pcm, 0, pcm.size)
+                        if (dumpFile != null && dumpBytes < 640_000L) {
+                            try {
+                                if (dumpStream == null) {
+                                    dumpStream = java.io.FileOutputStream(dumpFile)
+                                    Log.i(TAG, "dumping camera PCM to ${dumpFile.absolutePath}")
+                                }
+                                dumpStream?.write(pcm)
+                                dumpBytes += pcm.size
+                                if (dumpBytes >= 640_000L) {
+                                    dumpStream?.close()
+                                    dumpStream = null
+                                    Log.i(TAG, "PCM dump complete ($dumpBytes bytes)")
+                                }
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "PCM dump failed: ${t.message}")
+                                dumpStream = null
+                            }
+                        }
                         writtenBytes += pcm.size
                         decoded++
                         if (!nonZeroReported) {
@@ -166,6 +186,8 @@ class AacAudioPlayer {
         } catch (t: Throwable) {
             Log.w(TAG, "AAC player failed: ${t.message}", t)
         } finally {
+            try { dumpStream?.close() } catch (_: Throwable) {}
+            dumpStream = null
             try { track?.stop() } catch (_: Throwable) {}
             try { track?.release() } catch (_: Throwable) {}
             track = null
