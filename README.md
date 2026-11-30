@@ -42,6 +42,7 @@ python3 aiwit_mitm/camera_serial.py status
 - [`docs/TWO_WAY_AUDIO.md`](docs/TWO_WAY_AUDIO.md) — intercom/talkback protocol
 - [`docs/AUDIO_BRINGUP.md`](docs/AUDIO_BRINGUP.md) — microphone bring-up and camera patches
 - [`docs/VIDEOS.md`](docs/VIDEOS.md) — recordings/`.ts2` pipeline
+- [`docs/FIRMWARE_UPDATE.md`](docs/FIRMWARE_UPDATE.md) — OTA protocol (camera, cloud, app)
 - [`AGENTS.md`](AGENTS.md) — detailed operations, addresses and test procedures
 
 ## Safety
