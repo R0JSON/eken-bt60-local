@@ -16,8 +16,8 @@ local:
 
 The protocol was reconstructed from:
 
-- `mobile_app/aiwit-viewer` (`AiwitClient.kt`, `CloudMessagingClient.kt`,
-  `LiveSession.kt`, `PROGRESS_LOG.md`)
+- `aiwit-viewer` (`AiwitClient.kt`, `CloudMessagingClient.kt`,
+  `LiveSession.kt`)
 - decompiled `com.eken.aiwit` 3.5.7 and `ciapp` strings/functions
 - `aiwit_mitm/results/aiwit_mitm/capture.pcap` + `sslkeys.log` +
   `flows.jsonl`
@@ -54,8 +54,8 @@ The simplest way is the helper script, which uploads the hosts patch over UART
 and applies it on the camera:
 
 ```bash
-cd /home/keker2/Projects/praca_inzynierska/backend
-./scripts/point_camera.sh 10.209.203.201
+cd backend
+./scripts/point_camera.sh <LAN_BACKEND_IP>
 ```
 
 Close `picocom`/`minicom` first. The script writes an idempotent block to the

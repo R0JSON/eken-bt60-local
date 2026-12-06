@@ -19,7 +19,7 @@ audio.  They open directly in VLC, a browser, or any external player.
 Example URL:
 
 ```text
-https://192.168.1.239/media/de1-aiwit/EKDB_C712E448-8E36-D84A-7F8A-DD4BEE225549/20261118/20261118141720.mp4
+https://192.168.1.239/media/de1-aiwit/EKDB_<SERIAL>/20261118/20261118141720.mp4
 ```
 
 Range requests work, so players can seek.
@@ -27,7 +27,7 @@ Range requests work, so players can seek.
 The original camera files are preserved outside the gallery bucket:
 
 ```text
-backend/data/oss/originals/EKDB_C712E448-8E36-D84A-7F8A-DD4BEE225549/
+backend/data/oss/originals/EKDB_<SERIAL>/
   20261115/20261115225029.ts2
   20261115/20261115225029_hevc.mp4
   20261118/20261118141437.ts2

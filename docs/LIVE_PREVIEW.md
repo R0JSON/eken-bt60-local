@@ -45,7 +45,7 @@ not needed for the video path; live preview currently carries **video only**.
 
 | Item | Value |
 |---|---|
-| Camera | `192.168.1.160` (`EKDB_C712E448-8E36-D84A-7F8A-DD4BEE225549`) |
+| Camera | `192.168.1.160` (`EKDB_<SERIAL>`) |
 | Backend host | `192.168.1.239` |
 | Camera TLS command channel | `8891` (`cloud.py` advertises `0x0222BB`) |
 | Camera plain standby channel | `9307` (`0x01245B`, binary protocol) |
@@ -463,7 +463,7 @@ timestamp, then a KCP segment or RTP packet.
 | `KCP stats` `fwd` frozen, `rtx` growing | camera stopped encoding or NACK not reaching it | check standby; check `_send_nack` and source port |
 | `video seq gap` in app | relay `KCP gap skip` / `pending` | relay in-order buffer + NACK; app drops damaged AUs |
 | No UDP at all | `no UDP for 4s — restarting receiver` | relay peers empty / camera not sending; check viewer sync |
-| PIR stops uploading | `file_notification?event=PIR`, OSS files | `other_data.dat` reset (see `../AGENTS.md`) |
+| PIR stops uploading | `file_notification?event=PIR`, OSS files | reset `other_data.dat` / re-register camera |
 
 Useful logs:
 
@@ -483,7 +483,7 @@ python3 aiwit_mitm/camera_serial.py status
 The current build was verified on the bench camera with the emulator viewer:
 
 ```text
-backend: camera command channel logged in: EKDB_C712E448-...
+backend: camera command channel logged in: EKDB_<SERIAL>
 backend: camera relay sync ... enabling relay/KCP
 backend: KCP stats pkts=1500 fwd=1173 rtx=268 nack=36 skips=0 pending=0
 app:     MediaCodec HEVC decoder started 1280x720
